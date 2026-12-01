@@ -84,6 +84,7 @@
 | 2026-11-20 | **SAURON 0.5 INT8** (`sauron_0-5`; λ=0.5, block-mask+FD loss с restore) | per-layer ширины [18..320] (63 conv, align не кратен 16), bin 68.6 МБ (−33%), INT8 (FQ=161), md5(bin) 482d1b4e… | 1 | 0.7952 | 1.8 | 2.10 |
 | 2026-11-23 | **iter_gamma INT8** (`iter_gamma`; γ-firstN_iter Iter-A, final_A_int8) | ширины [16,24,32,48,64,96,128] (stem 16, enc1 48, enc2 96, enc3 128, dec 64), bin 13.4 МБ (−87%), INT8 (FQ=161), md5(bin) b553b9f5… | 1 | **0.8205** | **1.2** | **1.28** |
 | 2026-11-23 | **iter_activation INT8** (`iter_activation`; Iter-B акт-прунинг, final_B_int8) | те же ширины [16,24,32,48,64,96,128], bin 13.4 МБ, INT8 (FQ=161), md5(bin) 6fee88be… | 1 | 0.8145 | **1.2** | 1.29 |
+| 2026-11-25 | **CL2v2_56 INT8** (`CL2v2_56`; CL-2 conservative 2.6% структурной) | ширины [20,21,26,32,52,53,104,128,129,160], bin 26.5 МБ (−74%), INT8 (FQ=843), md5(bin) 8b292beb… | 1 | **0.8271** | 1.7 | **1.98** |
 
 ### По кейсам (Dice, HW-B)
 
