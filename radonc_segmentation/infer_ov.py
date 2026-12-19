@@ -224,6 +224,7 @@ def main():
         acc_precision=getattr(config, "ACCUMULATOR_PRECISION", "f32"),
         sched=getattr(config, "PIPELINE_SCHED", "queue"),
         output_layout=getattr(config, "OUTPUT_LAYOUT", "ncdhw"),
+        argmax_mode=getattr(config, "ARGMAX_MODE", "weighted"),
     )
 
     # 5. Возврат кропа и ресемплинг сегментации в исходную геометрию пациента

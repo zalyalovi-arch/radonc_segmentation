@@ -89,6 +89,7 @@ ACCUMULATOR = "disk"  # disk | ram
 ACCUMULATOR_PRECISION = "f32"  # f32 | f16 — тип логитов в накопителе (f16 вдвое режет трафик memmap)
 PIPELINE_SCHED = "queue"  # queue | rotate — планировщик async-патчей (rotate копит до переиспользования запроса)
 OUTPUT_LAYOUT = "ncdhw"  # ncdhw | ndhwc — лэйаут выхода модели (ndhwc убирает конверсию выхода ~5% ядра)
+ARGMAX_MODE = "weighted"  # weighted | raw — raw: argmax накопленных логитов без нормализации (деления и weights-аккумулятор не нужны; класс тот же)
 
 # модели и данные. ПУСТОЕ ЗНАЧЕНИЕ = подпапка проекта (переносимо между
 # компьютерами); в settings.ini можно задать и абсолютный путь.
@@ -306,6 +307,7 @@ def _load_settings():
     set_str("inference", "ACCUMULATOR_PRECISION", "ACCUMULATOR_PRECISION")
     set_str("inference", "PIPELINE_SCHED", "PIPELINE_SCHED")
     set_str("inference", "OUTPUT_LAYOUT", "OUTPUT_LAYOUT")
+    set_str("inference", "ARGMAX_MODE", "ARGMAX_MODE")
 
     folds_raw = get("inference", "FOLDS")
     if folds_raw is not None and folds_raw.strip() != "":
@@ -345,6 +347,8 @@ def _load_settings():
         raise SettingsValidationError(f"[settings.ini] inference.PIPELINE_SCHED: допустимо queue | rotate, получено {g['PIPELINE_SCHED']!r}")
     if str(g["OUTPUT_LAYOUT"]).lower() not in ("ncdhw", "ndhwc"):
         raise SettingsValidationError(f"[settings.ini] inference.OUTPUT_LAYOUT: допустимо ncdhw | ndhwc, получено {g['OUTPUT_LAYOUT']!r}")
+    if str(g["ARGMAX_MODE"]).lower() not in ("weighted", "raw"):
+        raise SettingsValidationError(f"[settings.ini] inference.ARGMAX_MODE: допустимо weighted | raw, получено {g['ARGMAX_MODE']!r}")
     if str(g["DEFAULT_VARIANT"]).lower() == "legacy":
         print("[config] ВНИМАНИЕ: VARIANT=legacy устарел (вердикт 07.11: aligned лучше по "
               "MACRO и малым структурам при равной скорости) — использую aligned")

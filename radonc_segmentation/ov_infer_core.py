@@ -98,6 +98,48 @@ if _HAS_NUMBA:
                             accumulator[c, oz, oy, x0 + x] += logits[c, z, y, x] * gaussian[z, y, x]
 
 
+@njit(parallel=True, cache=True)
+def _argmax_raw_numba(logits):
+    """argmax накопленных логитов БЕЗ нормализации: деление на положительную
+    константу (W*N) класс не меняет. Тай -> первый максимум (strict >)."""
+    nC, nZ, nY, nX = logits.shape
+    out = np.empty((nZ, nY, nX), np.uint8)
+    for z in prange(nZ):
+        best = np.empty((nY, nX), np.float32)
+        for y in range(nY):
+            for x in range(nX):
+                best[y, x] = logits[0, z, y, x]
+                out[z, y, x] = 0
+        for c in range(1, nC):
+            for y in range(nY):
+                for x in range(nX):
+                    v = logits[c, z, y, x]
+                    if v > best[y, x]:
+                        best[y, x] = v
+                        out[z, y, x] = c
+    return out
+
+
+def _argmax_raw_numpy(logits, z_chunk=8):
+    """NumPy raw argmax с ограниченными буферами (best+mask на чанк) —
+    для машин без numba и для f16-аккумулятора (сравнения без конверсии)."""
+    nC, nZ, nY, nX = logits.shape
+    if nC > 256:
+        raise ValueError(f"uint8-argmax поддерживает не более 256 классов, получено {nC}")
+    seg = np.zeros((nZ, nY, nX), dtype=np.uint8)
+    for z0 in range(0, nZ, z_chunk):
+        z1 = min(z0 + z_chunk, nZ)
+        best = np.array(logits[0, z0:z1], copy=True)
+        mask = np.empty(best.shape, dtype=np.bool_)
+        labels = seg[z0:z1]
+        for c in range(1, nC):
+            current = logits[c, z0:z1]
+            np.greater(current, best, out=mask)
+            np.copyto(best, current, where=mask)
+            np.copyto(labels, np.uint8(c), where=mask)
+    return seg
+
+
 def compute_steps(shape, patch_size, stride_ratio):
     """Начала патчей по каждой оси; последний патч прижимается к краю (как в legacy)."""
     steps_list = []
@@ -211,9 +253,11 @@ def ensure_device(core, device):
         )
 
 
-def _open_memmaps(tmp_dir, num_classes, shape, logits_dtype=np.float32):
-    logits_path = os.path.join(tmp_dir, "ensemble_logits.dat")
-    weights_path = os.path.join(tmp_dir, "ensemble_weights.dat")
+def _open_memmaps(tmp_dir, num_classes, shape, logits_dtype=np.float32, with_weights=True):
+    # уникальные имена на процесс: два параллельных запуска с общим tmp_dir не конфликтуют
+    suffix = f"_{os.getpid()}" if os.getpid() else ""
+    logits_path = os.path.join(tmp_dir, f"ensemble_logits{suffix}.dat")
+    weights_path = os.path.join(tmp_dir, f"ensemble_weights{suffix}.dat")
     logits_bytes = num_classes * int(np.prod(shape)) * np.dtype(logits_dtype).itemsize
     free = shutil.disk_usage(tmp_dir).free
     if free < logits_bytes * 1.1:
@@ -222,9 +266,11 @@ def _open_memmaps(tmp_dir, num_classes, shape, logits_dtype=np.float32):
             f"свободно {free / 1e9:.1f} ГБ ({tmp_dir})"
         )
     logits_mm = np.memmap(logits_path, dtype=logits_dtype, mode="w+", shape=(num_classes,) + shape)
-    weights_mm = np.memmap(weights_path, dtype=np.float32, mode="w+", shape=shape)
     logits_mm[:] = 0
-    weights_mm[:] = 0
+    weights_mm = None
+    if with_weights:
+        weights_mm = np.memmap(weights_path, dtype=np.float32, mode="w+", shape=shape)
+        weights_mm[:] = 0
     return logits_mm, weights_mm, logits_path, weights_path
 
 
@@ -263,6 +309,7 @@ def run_sliding_window(
     acc_precision="f32",
     sched="queue",
     output_layout="ncdhw",
+    argmax_mode="weighted",
     log=print,
 ):
     """
@@ -299,6 +346,9 @@ def run_sliding_window(
     logits_dtype = np.float16 if str(acc_precision).lower() == "f16" else np.float32
     if logits_dtype is np.float16:
         log("   Накопление логитов в fp16 (ACCUMULATOR_PRECISION=f16)")
+    raw_argmax = str(argmax_mode).lower() == "raw"
+    if raw_argmax:
+        log("   ARGMAX_MODE=raw: веса не накапливаются, финализация без нормализации")
     logits_mm = weights_mm = None
     logits_path = weights_path = None
     fold_times = {}
@@ -307,10 +357,11 @@ def run_sliding_window(
         if use_ram:
             log("   Накопление логитов в ОЗУ (ACCUMULATOR=ram)")
             logits_mm = np.zeros((num_classes,) + data_padded.shape, dtype=logits_dtype)
-            weights_mm = np.zeros(data_padded.shape, dtype=np.float32)
+            weights_mm = np.zeros(data_padded.shape, dtype=np.float32) if not raw_argmax else None
         else:
             logits_mm, weights_mm, logits_path, weights_path = _open_memmaps(
-                tmp_dir, num_classes, data_padded.shape, logits_dtype=logits_dtype
+                tmp_dir, num_classes, data_padded.shape, logits_dtype=logits_dtype,
+                with_weights=not raw_argmax
             )
         gaussian_map = compute_gaussian_map(patch_size)
 
@@ -506,26 +557,33 @@ def run_sliding_window(
         # на элемент та же -> бит-в-бит. При numba — параллельный ядро-argmax
         # (x13 быстрее numpy на синтетике 06.11, тай-ы идентичны).
         t_fin = time.perf_counter()
-        log("   Нормировка по гауссовым весам и усреднение фолдов...")
-        weights_full = np.array(weights_mm, dtype=np.float32)  # (Z,Y,X) в ОЗУ
-        safe_weights = np.where(weights_full > 1e-8, weights_full, 1.0)
-        del weights_full
         n_folds = len(folds)
-
-        seg = np.empty(data_padded.shape, dtype=np.uint8)
-        if _HAS_NUMBA and logits_dtype is np.float32:
-            # numba не поддерживает f16-арифметику: f16-аккумулятор уходит в numpy-путь
-            log("   Финализация: numba-argmax (параллельный)")
-            seg[:] = _argmax_weighted_numba(logits_mm, safe_weights, np.float32(n_folds))
+        seg = None
+        if raw_argmax:
+            log("   Финализация: raw argmax (без нормализации)")
+            if _HAS_NUMBA and logits_dtype is np.float32:
+                seg = _argmax_raw_numba(logits_mm)
+            else:
+                seg = _argmax_raw_numpy(logits_mm)
         else:
-            z_chunk = 16
-            for z0 in range(0, data_padded.shape[0], z_chunk):
-                z1 = min(z0 + z_chunk, data_padded.shape[0])
-                block = np.array(logits_mm[:, z0:z1])  # копия чанка в ОЗУ (нативный dtype)
-                block /= safe_weights[z0:z1]
-                block /= n_folds
-                seg[z0:z1] = np.argmax(block.astype(np.float32), axis=0).astype(np.uint8)
-                del block
+            log("   Нормировка по гауссовым весам и усреднение фолдов...")
+            weights_full = np.array(weights_mm, dtype=np.float32)  # (Z,Y,X) в ОЗУ
+            safe_weights = np.where(weights_full > 1e-8, weights_full, 1.0)
+            del weights_full
+            seg = np.empty(data_padded.shape, dtype=np.uint8)
+            if _HAS_NUMBA and logits_dtype is np.float32:
+                # numba не поддерживает f16-арифметику: f16-аккумулятор уходит в numpy-путь
+                log("   Финализация: numba-argmax (параллельный)")
+                seg[:] = _argmax_weighted_numba(logits_mm, safe_weights, np.float32(n_folds))
+            else:
+                z_chunk = 16
+                for z0 in range(0, data_padded.shape[0], z_chunk):
+                    z1 = min(z0 + z_chunk, data_padded.shape[0])
+                    block = np.array(logits_mm[:, z0:z1])  # копия чанка в ОЗУ (нативный dtype)
+                    block /= safe_weights[z0:z1]
+                    block /= n_folds
+                    seg[z0:z1] = np.argmax(block.astype(np.float32), axis=0).astype(np.uint8)
+                    del block
         log(f"   Финализация: {time.perf_counter() - t_fin:.1f} с")
 
         seg = unpad(seg, pad_needed)
@@ -541,6 +599,7 @@ def run_sliding_window(
             "shape_zyx": list(data_zyx.shape),
             "padded": any(p != (0, 0) for p in pad_needed),
             "batch_size": int(batch_size),
+            "argmax_mode": str(argmax_mode),
         }
         return seg, stats
 
