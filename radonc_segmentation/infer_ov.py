@@ -225,6 +225,7 @@ def main():
         sched=getattr(config, "PIPELINE_SCHED", "queue"),
         output_layout=getattr(config, "OUTPUT_LAYOUT", "ncdhw"),
         argmax_mode=getattr(config, "ARGMAX_MODE", "weighted"),
+        streaming_z=bool(getattr(config, "STREAMING_Z", False)),
     )
 
     # 5. Возврат кропа и ресемплинг сегментации в исходную геометрию пациента

@@ -90,6 +90,7 @@ ACCUMULATOR_PRECISION = "f32"  # f32 | f16 — тип логитов в нако
 PIPELINE_SCHED = "queue"  # queue | rotate — планировщик async-патчей (rotate копит до переиспользования запроса)
 OUTPUT_LAYOUT = "ncdhw"  # ncdhw | ndhwc — лэйаут выхода модели (ndhwc убирает конверсию выхода ~5% ядра)
 ARGMAX_MODE = "weighted"  # weighted | raw — raw: argmax накопленных логитов без нормализации (деления и weights-аккумулятор не нужны; класс тот же)
+STREAMING_Z = false  # true — потоковое накопление по Z-слэбам в ОЗУ без memmap логитов (один фолд, f32, batch=1; RAM-гард автоматический)
 
 # модели и данные. ПУСТОЕ ЗНАЧЕНИЕ = подпапка проекта (переносимо между
 # компьютерами); в settings.ini можно задать и абсолютный путь.
@@ -308,6 +309,7 @@ def _load_settings():
     set_str("inference", "PIPELINE_SCHED", "PIPELINE_SCHED")
     set_str("inference", "OUTPUT_LAYOUT", "OUTPUT_LAYOUT")
     set_str("inference", "ARGMAX_MODE", "ARGMAX_MODE")
+    set_str("inference", "STREAMING_Z", "STREAMING_Z")
 
     folds_raw = get("inference", "FOLDS")
     if folds_raw is not None and folds_raw.strip() != "":
@@ -349,6 +351,9 @@ def _load_settings():
         raise SettingsValidationError(f"[settings.ini] inference.OUTPUT_LAYOUT: допустимо ncdhw | ndhwc, получено {g['OUTPUT_LAYOUT']!r}")
     if str(g["ARGMAX_MODE"]).lower() not in ("weighted", "raw"):
         raise SettingsValidationError(f"[settings.ini] inference.ARGMAX_MODE: допустимо weighted | raw, получено {g['ARGMAX_MODE']!r}")
+    if str(g["STREAMING_Z"]).lower() not in ("true", "false", "1", "0", "yes", "no", "on", "off"):
+        raise SettingsValidationError(f"[settings.ini] inference.STREAMING_Z: допустимо true | false, получено {g['STREAMING_Z']!r}")
+    g["STREAMING_Z"] = str(g["STREAMING_Z"]).lower() in ("true", "1", "yes", "on")
     if str(g["DEFAULT_VARIANT"]).lower() == "legacy":
         print("[config] ВНИМАНИЕ: VARIANT=legacy устарел (вердикт 07.11: aligned лучше по "
               "MACRO и малым структурам при равной скорости) — использую aligned")

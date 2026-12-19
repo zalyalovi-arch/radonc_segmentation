@@ -78,9 +78,12 @@ if _HAS_NUMBA:
         цикл по c континуален. fastmath выключен: та же последовательность
         округлений (умножение, затем сложение) -> бит-в-бит с numpy-путём."""
         nC, nD, nH, nW = logits.shape
+        nT = accumulator.shape[1]
         if channels_last:
             for z in range(nD):
                 oz = z0 + z - z_base
+                if oz < 0 or oz >= nT:
+                    continue
                 for y in range(nH):
                     oy = y0 + y
                     for x in range(nW):
@@ -92,6 +95,8 @@ if _HAS_NUMBA:
             for c in range(nC):
                 for z in range(nD):
                     oz = z0 + z - z_base
+                    if oz < 0 or oz >= nT:
+                        continue
                     for y in range(nH):
                         oy = y0 + y
                         for x in range(nW):
@@ -313,6 +318,7 @@ def run_sliding_window(
     sched="queue",
     output_layout="ncdhw",
     argmax_mode="weighted",
+    streaming_z=False,
     log=print,
 ):
     """
@@ -356,8 +362,34 @@ def run_sliding_window(
     logits_path = weights_path = None
     fold_times = {}
 
+    use_streaming = (streaming_z and len(folds) == 1 and logits_dtype is np.float32
+                     and batch_size == 1)
+    if use_streaming:
+        slab_bytes = (num_classes * patch_size[0] * data_padded.shape[1]
+                      * data_padded.shape[2] * 4)
+        w_slab_bytes = (patch_size[0] * data_padded.shape[1] * data_padded.shape[2] * 4
+                        if str(argmax_mode).lower() != "raw" else 0)
+        need = int((slab_bytes + w_slab_bytes) * 1.5 + 700 * 2**20)
+        avail = None
+        try:
+            import psutil
+            avail = psutil.virtual_memory().available
+        except Exception:
+            pass
+        if avail is None or avail < need:
+            why = (f"нужно ~{(slab_bytes + w_slab_bytes) / 2**20:.0f} МиБ слэб "
+                   f"(резерв x1.5 + 700 МиБ), доступно "
+                   + (f"{avail / 2**30:.2f} ГБ" if avail is not None else "неизвестно (нет psutil)"))
+            log(f"   STREAMING_Z отклонён: {why} — обычный аккумулятор")
+            use_streaming = False
+        else:
+            log(f"   STREAMING_Z: слэб {(slab_bytes + w_slab_bytes) / 2**20:.0f} МиБ в ОЗУ, "
+                f"memmap логитов не создаётся")
+
     try:
-        if use_ram:
+        if use_streaming:
+            pass  # слэб выделяется внутри фолда; memmap логитов не существует
+        elif use_ram:
             log("   Накопление логитов в ОЗУ (ACCUMULATOR=ram)")
             logits_mm = np.zeros((num_classes,) + data_padded.shape, dtype=logits_dtype)
             weights_mm = np.zeros(data_padded.shape, dtype=np.float32) if not raw_argmax else None
@@ -398,8 +430,14 @@ def run_sliding_window(
             else:
                 if acc_buf is None:
                     acc_buf = np.empty((num_classes,) + tuple(patch_size), dtype=np.float32)
-                np.multiply(logits_c, gaussian_map, out=acc_buf)
-                target[:, z0:z1, y0:y1, x0:x1] += acc_buf
+                # пересечение патча с окном target (в стриминге target — слэб
+                # с относительными строками; возможно обрезание по краю)
+                t_lo = max(z0, z_base)
+                t_hi = min(z0 + patch_size[0], z_base + target.shape[1])
+                src_lo, src_hi = t_lo - z0, t_hi - z0
+                np.multiply(logits_c[:, src_lo:src_hi], gaussian_map[src_lo:src_hi],
+                            out=acc_buf[:, :src_hi - src_lo])
+                target[:, t_lo - z_base:t_hi - z_base, y0:y1, x0:x1] += acc_buf[:, :src_hi - src_lo]
             if weights_mm is not None:
                 weights_mm[z0:z1, y0:y1, x0:x1] += gaussian_map
 
@@ -447,12 +485,12 @@ def run_sliding_window(
                                 x0:x0 + patch_size[2]]
                 )
 
-            if n_async > 1 and str(sched).lower() == "rotate":
-                # rotate-планировщик: ждём конкретный запрос, копим его результат
-                # и только потом переиспользуем слот — копия выхода не нужна,
-                # накопление перекрывается с инференсом остальных слотов.
-                # Вход пишем прямо в тензор запроса (np.copyto): ноль аллокаций
-                # и одна копия вместо двух на патч.
+            def _run_rotate(batches_, acc_fn):
+                """rotate-планировщик: ждём конкретный запрос, копим его результат
+                и только потом переиспользуем слот — копия выхода не нужна,
+                накопление перекрывается с инференсом остальных слотов.
+                Вход пишем прямо в тензор запроса (np.copyto): ноль аллокаций
+                и одна копия вместо двух на патч. acc_fn(logits_c, z0, y0, x0)."""
                 rot_reqs = [compiled.create_infer_request() for _ in range(n_async)]
                 in_bufs = [np.asarray(r.get_input_tensor(0).data) for r in rot_reqs]
 
@@ -478,15 +516,15 @@ def run_sliding_window(
                     rot_reqs[slot].wait()
                     c = to_cdhw(np.asarray(rot_reqs[slot].get_output_tensor(0).data))
                     for i, (z0, y0, x0) in enumerate(batch_indices):
-                        accumulate(logits_mm, 0, c[i], z0, y0, x0)
+                        acc_fn(c[i], z0, y0, x0)
                     done_count += len(batch_indices)
                     pbar.update(len(batch_indices))
 
                 live = []
-                for k, batch_indices in enumerate(batches[:n_async]):
+                for k, batch_indices in enumerate(batches_[:n_async]):
                     _start(k, batch_indices)
                     live.append((k, batch_indices))
-                for batch_indices in batches[n_async:]:
+                for batch_indices in batches_[n_async:]:
                     slot, done_ud = live.pop(0)
                     _collect(slot, done_ud)
                     _start(slot, batch_indices)
@@ -494,6 +532,48 @@ def run_sliding_window(
                 while live:
                     slot, done_ud = live.pop(0)
                     _collect(slot, done_ud)
+
+            if use_streaming:
+                # Z-slab стриминг (один фолд): аккумулятор — активное окно по Z в ОЗУ;
+                # завершившиеся слои аргмаксаются в seg, перекрытие сдвигается.
+                # memmap-файл логитов не создаётся.
+                pz_ = patch_size[0]
+                seg = np.empty(data_padded.shape, dtype=np.uint8)
+                slab = np.zeros((num_classes, pz_) + data_padded.shape[1:], dtype=np.float32)
+                w_slab = (np.zeros((pz_,) + data_padded.shape[1:], dtype=np.float32)
+                          if not raw_argmax else None)
+                z_steps = steps_list[0]
+                for gi, zk in enumerate(z_steps):
+                    z_next = z_steps[gi + 1] if gi + 1 < len(z_steps) else data_padded.shape[0]
+                    group_idx = [(zk, y, x) for y in steps_list[1] for x in steps_list[2]]
+                    g_batches = [[idx] for idx in group_idx]
+                    if w_slab is not None:
+                        def acc_g(lg, zz0, yy0, xx0, _t=slab, _zb=zk, _w=w_slab):
+                            accumulate(_t, _zb, lg, zz0, yy0, xx0)
+                            _w[zz0 - _zb:zz0 - _zb + patch_size[0],
+                               yy0:yy0 + patch_size[1],
+                               xx0:xx0 + patch_size[2]] += gaussian_map
+                    else:
+                        def acc_g(lg, zz0, yy0, xx0, _t=slab, _zb=zk):
+                            accumulate(_t, _zb, lg, zz0, yy0, xx0)
+                    _run_rotate(g_batches, acc_g)
+                    keep_n = z_next - zk
+                    if w_slab is not None:
+                        seg[zk:z_next] = _argmax_weighted_numba(
+                            slab[:, :keep_n], w_slab[:keep_n], np.float32(1.0))[:keep_n]
+                    else:
+                        seg[zk:z_next] = _argmax_raw_numba(slab[:, :keep_n])[:keep_n]
+                    if gi + 1 < len(z_steps):
+                        keep = pz_ - keep_n
+                        slab[:, :keep] = slab[:, keep_n:pz_]  # сдвиг по оси Z (ось 1)
+                        slab[:, keep:pz_] = 0
+                        if w_slab is not None:
+                            w_slab[:keep] = w_slab[keep_n:pz_]
+                            w_slab[keep:pz_] = 0
+                log("   Финализация: выполнена потоково по слэбам (STREAMING_Z)")
+            elif n_async > 1 and str(sched).lower() == "rotate":
+                _run_rotate(batches,
+                            lambda lg, zz0, yy0, xx0: accumulate(logits_mm, 0, lg, zz0, yy0, xx0))
             elif n_async > 1:
                 done_q: _queue.Queue = _queue.Queue()
 
@@ -556,6 +636,24 @@ def run_sliding_window(
             del model, compiled, infer_request
             gc.collect()
 
+        # --- Финализация (для STREAMING_Z уже выполнена по слэбам) ---
+        if use_streaming:
+            total_s = time.perf_counter() - t_start
+            stats = {
+                "n_patches_per_fold": n_patches,
+                "folds": list(folds),
+                "patch_size": tuple(int(p) for p in patch_size),
+                "num_classes": num_classes,
+                "fold_times_s": fold_times,
+                "total_s": total_s,
+                "sec_per_patch": sum(fold_times.values()) / max(1, n_patches * len(folds)),
+                "shape_zyx": list(data_zyx.shape),
+                "padded": any(p != (0, 0) for p in pad_needed),
+                "batch_size": int(batch_size),
+                "argmax_mode": str(argmax_mode),
+                "streaming_z": True,
+            }
+            return seg, stats
         # --- Финализация (однопроходная): деление на веса и усреднение фолдов
         # делаем в чанке argmax-цикла, а не in-place во всём логит-хранилище —
         # экономит запись и перечтение аккумулятора (~4 ГБ трафика); арифметика
