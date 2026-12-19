@@ -70,6 +70,33 @@ if _HAS_NUMBA:
                     out[z, y, x] = bi[y, x]
         return out
 
+    @njit(cache=True, nogil=True)
+    def _accumulate_f32_numba(accumulator, logits, gaussian, z_base, z0, y0, x0, channels_last):
+        """Fused-накопление одним проходом: accumulator[..., voxel] += logits * gaussian.
+        Заменяет multiply->acc_buf->add (−50% логического трафика, без acc_buf).
+        channels_last: память logits (D,H,W,C) (выход NDHWC) — тогда внутренний
+        цикл по c континуален. fastmath выключен: та же последовательность
+        округлений (умножение, затем сложение) -> бит-в-бит с numpy-путём."""
+        nC, nD, nH, nW = logits.shape
+        if channels_last:
+            for z in range(nD):
+                oz = z0 + z - z_base
+                for y in range(nH):
+                    oy = y0 + y
+                    for x in range(nW):
+                        g = gaussian[z, y, x]
+                        ox = x0 + x
+                        for c in range(nC):
+                            accumulator[c, oz, oy, ox] += logits[c, z, y, x] * g
+        else:
+            for c in range(nC):
+                for z in range(nD):
+                    oz = z0 + z - z_base
+                    for y in range(nH):
+                        oy = y0 + y
+                        for x in range(nW):
+                            accumulator[c, oz, oy, x0 + x] += logits[c, z, y, x] * gaussian[z, y, x]
+
 
 def compute_steps(shape, patch_size, stride_ratio):
     """Начала патчей по каждой оси; последний патч прижимается к краю (как в legacy)."""
@@ -300,17 +327,27 @@ def run_sliding_window(
                 if a.shape[-1] == num_classes:
                     return a.transpose(0, 4, 1, 2, 3)
             raise RuntimeError(f"Неожиданная форма выхода модели: {a.shape}")
-        # Постоянный буфер взвешивания: экономит аллокацию ~250 МБ на каждый патч
-        acc_buf = np.empty((num_classes,) + tuple(patch_size), dtype=np.float32)
+        # Постоянный буфер взвешивания для numpy-фолбэка; при numba-пути не нужен
+        acc_buf = None
 
-        def accumulate(logits_c, z0, y0, x0):
-            # logits_c: карта классов (32, Pz, Py, Px) для ОДНОГО патча
+        def accumulate(target, z_base, logits_c, z0, y0, x0):
+            # logits_c: карта классов (C, Pz, Py, Px) для ОДНОГО патча (CDHW-логика;
+            # память может быть CDHW или DHWC при OUTPUT_LAYOUT=ndhwc)
+            nonlocal acc_buf
             z1 = z0 + patch_size[0]
             y1 = y0 + patch_size[1]
             x1 = x0 + patch_size[2]
-            np.multiply(logits_c, gaussian_map, out=acc_buf)
-            logits_mm[:, z0:z1, y0:y1, x0:x1] += acc_buf
-            weights_mm[z0:z1, y0:y1, x0:x1] += gaussian_map
+            if _HAS_NUMBA and target.dtype == np.float32 and logits_c.dtype == np.float32:
+                channels_last = logits_c.strides[0] == logits_c.itemsize
+                _accumulate_f32_numba(target, logits_c, gaussian_map,
+                                      z_base, z0, y0, x0, channels_last)
+            else:
+                if acc_buf is None:
+                    acc_buf = np.empty((num_classes,) + tuple(patch_size), dtype=np.float32)
+                np.multiply(logits_c, gaussian_map, out=acc_buf)
+                target[:, z0:z1, y0:y1, x0:x1] += acc_buf
+            if weights_mm is not None:
+                weights_mm[z0:z1, y0:y1, x0:x1] += gaussian_map
 
         for fold in folds:
             t_fold = time.perf_counter()
@@ -386,7 +423,7 @@ def run_sliding_window(
                     rot_reqs[slot].wait()
                     c = to_cdhw(np.asarray(rot_reqs[slot].get_output_tensor(0).data))
                     for i, (z0, y0, x0) in enumerate(batch_indices):
-                        accumulate(c[i], z0, y0, x0)
+                        accumulate(logits_mm, 0, c[i], z0, y0, x0)
                     done_count += len(batch_indices)
                     pbar.update(len(batch_indices))
 
@@ -427,7 +464,7 @@ def run_sliding_window(
                         batch_ud, logits = done_q.get()
                         c = to_cdhw(logits)
                         for i, (z0, y0, x0) in enumerate(batch_ud):
-                            accumulate(c[i], z0, y0, x0)
+                            accumulate(logits_mm, 0, c[i], z0, y0, x0)
                         done_count += len(batch_ud)
                         pbar.update(len(batch_ud))
                 async_q.wait_all()
@@ -435,7 +472,7 @@ def run_sliding_window(
                     batch_ud, logits = done_q.get()
                     c = to_cdhw(logits)
                     for i, (z0, y0, x0) in enumerate(batch_ud):
-                        accumulate(c[i], z0, y0, x0)
+                        accumulate(logits_mm, 0, c[i], z0, y0, x0)
                     done_count += len(batch_ud)
                     pbar.update(len(batch_ud))
                 del async_q
@@ -449,7 +486,7 @@ def run_sliding_window(
                     result = infer_request.infer(inputs={in_name: tensor})
                     logits = to_cdhw(result[out_name])
                     for i, (z0, y0, x0) in enumerate(batch_indices):
-                        accumulate(logits[i], z0, y0, x0)
+                        accumulate(logits_mm, 0, logits[i], z0, y0, x0)
                     done_count += len(batch_indices)
                     pbar.update(len(batch_indices))
 
