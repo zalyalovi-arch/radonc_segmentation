@@ -266,19 +266,22 @@ def _open_memmaps(tmp_dir, num_classes, shape, logits_dtype=np.float32, with_wei
             f"свободно {free / 1e9:.1f} ГБ ({tmp_dir})"
         )
     logits_mm = np.memmap(logits_path, dtype=logits_dtype, mode="w+", shape=(num_classes,) + shape)
+    t0 = time.perf_counter()
     logits_mm[:] = 0
     weights_mm = None
     if with_weights:
         weights_mm = np.memmap(weights_path, dtype=np.float32, mode="w+", shape=shape)
         weights_mm[:] = 0
+    init_s = time.perf_counter() - t0
+    print(f"   Обнуление аккумулятора ({logits_bytes / 2**20:.0f} МиБ): {init_s:.1f} с")
     return logits_mm, weights_mm, logits_path, weights_path
 
 
 def _close_and_remove(mm, path):
-    try:
-        mm.flush()
-    except Exception:
-        pass
+    # Без mm.flush(): файл временный и сразу удаляется — принудительная
+    # запись ~2 ГБ грязных страниц на диск перед удалением не нужна
+    # (находка ревью 07.11; закрытие mapping отсоединяет файл, ОС
+    # завершает запись фоново). Данные сегментации в файл не пишутся.
     try:
         mm._mmap.close()
     except Exception:
