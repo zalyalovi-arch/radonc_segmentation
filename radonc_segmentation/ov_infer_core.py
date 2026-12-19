@@ -417,7 +417,8 @@ def run_sliding_window(
                 pp.output().tensor().set_layout(ov.Layout("NDHWC"))
                 model = pp.build()
             compiled = core.compile_model(model, device, config=compile_config)
-            infer_request = compiled.create_infer_request()
+            infer_request = None  # создаётся только в sync-ветке (иначе лишний
+            # запрос держит выходной буфер ~252 МиБ — находка ревью 07.11)
             in_name = compiled.input(0).any_name
             out_name = compiled.output(0).any_name
 
@@ -528,6 +529,7 @@ def run_sliding_window(
                     pbar.update(len(batch_ud))
                 del async_q
             else:
+                infer_request = compiled.create_infer_request()
                 for batch_indices in batches:
                     if len(batch_indices) == 1:
                         z0, y0, x0 = batch_indices[0]
