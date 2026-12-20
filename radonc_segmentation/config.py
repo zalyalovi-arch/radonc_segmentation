@@ -90,7 +90,7 @@ ACCUMULATOR_PRECISION = "f32"  # f32 | f16 — тип логитов в нако
 PIPELINE_SCHED = "queue"  # queue | rotate — планировщик async-патчей (rotate копит до переиспользования запроса)
 OUTPUT_LAYOUT = "ncdhw"  # ncdhw | ndhwc — лэйаут выхода модели (ndhwc убирает конверсию выхода ~5% ядра)
 ARGMAX_MODE = "weighted"  # weighted | raw — raw: argmax накопленных логитов без нормализации (деления и weights-аккумулятор не нужны; класс тот же)
-STREAMING_Z = false  # true — потоковое накопление по Z-слэбам в ОЗУ без memmap логитов (один фолд, f32, batch=1; RAM-гард автоматический)
+STREAMING_Z = False  # true — потоковое накопление по Z-слэбам в ОЗУ без memmap логитов (один фолд, f32, batch=1; RAM-гард автоматический)
 
 # модели и данные. ПУСТОЕ ЗНАЧЕНИЕ = подпапка проекта (переносимо между
 # компьютерами); в settings.ini можно задать и абсолютный путь.
