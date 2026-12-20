@@ -123,13 +123,19 @@ def m_keep_largest(mask):
 
 
 def m_remove_small(mask, min_voxels=50):
+    # фикс ревью 20.12: единственная компонента меньше min_voxels теперь
+    # тоже удаляется (раньше n<=1 возвращал маску как есть); lookup-таблица
+    # вместо np.isin — быстрее и без временных массивов
+    min_voxels = int(min_voxels)
+    if min_voxels < 1:
+        raise ValueError(f"min_voxels должен быть >= 1, получено {min_voxels}")
     lab, n = ndimage.label(mask)
-    if n <= 1:
+    if n == 0:
         return mask
     sizes = np.bincount(lab.ravel())
-    sizes[0] = 0
-    keep = np.where(sizes >= int(min_voxels))[0]
-    return np.isin(lab, keep)
+    keep = sizes >= min_voxels
+    keep[0] = False
+    return keep[lab]
 
 
 def m_fill_all(mask):

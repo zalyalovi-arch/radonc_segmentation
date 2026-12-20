@@ -103,26 +103,26 @@ if _HAS_NUMBA:
                             accumulator[c, oz, oy, x0 + x] += logits[c, z, y, x] * gaussian[z, y, x]
 
 
-@njit(parallel=True, cache=True)
-def _argmax_raw_numba(logits):
-    """argmax накопленных логитов БЕЗ нормализации: деление на положительную
-    константу (W*N) класс не меняет. Тай -> первый максимум (strict >)."""
-    nC, nZ, nY, nX = logits.shape
-    out = np.empty((nZ, nY, nX), np.uint8)
-    for z in prange(nZ):
-        best = np.empty((nY, nX), np.float32)
-        for y in range(nY):
-            for x in range(nX):
-                best[y, x] = logits[0, z, y, x]
-                out[z, y, x] = 0
-        for c in range(1, nC):
+    @njit(parallel=True, cache=True)
+    def _argmax_raw_numba(logits):
+        """argmax накопленных логитов БЕЗ нормализации: деление на положительную
+        константу (W*N) класс не меняет. Тай -> первый максимум (strict >)."""
+        nC, nZ, nY, nX = logits.shape
+        out = np.empty((nZ, nY, nX), np.uint8)
+        for z in prange(nZ):
+            best = np.empty((nY, nX), np.float32)
             for y in range(nY):
                 for x in range(nX):
-                    v = logits[c, z, y, x]
-                    if v > best[y, x]:
-                        best[y, x] = v
-                        out[z, y, x] = c
-    return out
+                    best[y, x] = logits[0, z, y, x]
+                    out[z, y, x] = 0
+            for c in range(1, nC):
+                for y in range(nY):
+                    for x in range(nX):
+                        v = logits[c, z, y, x]
+                        if v > best[y, x]:
+                            best[y, x] = v
+                            out[z, y, x] = c
+        return out
 
 
 def _argmax_raw_numpy(logits, z_chunk=8):
@@ -363,7 +363,7 @@ def run_sliding_window(
     fold_times = {}
 
     use_streaming = (streaming_z and len(folds) == 1 and logits_dtype is np.float32
-                     and batch_size == 1)
+                     and batch_size == 1 and _HAS_NUMBA)
     if use_streaming:
         slab_bytes = (num_classes * patch_size[0] * data_padded.shape[1]
                       * data_padded.shape[2] * 4)
@@ -653,6 +653,7 @@ def run_sliding_window(
                 "argmax_mode": str(argmax_mode),
                 "streaming_z": True,
             }
+            seg = unpad(seg, pad_needed)  # баг ревью 20.12: seg возвращался паддированным
             return seg, stats
         # --- Финализация (однопроходная): деление на веса и усреднение фолдов
         # делаем в чанке argmax-цикла, а не in-place во всём логит-хранилище —
