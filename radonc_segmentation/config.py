@@ -89,7 +89,7 @@ ACCUMULATOR = "disk"  # disk | ram
 ACCUMULATOR_PRECISION = "f32"  # f32 | f16 — тип логитов в накопителе (f16 вдвое режет трафик memmap)
 PIPELINE_SCHED = "queue"  # queue | rotate — планировщик async-патчей (rotate копит до переиспользования запроса)
 OUTPUT_LAYOUT = "ncdhw"  # ncdhw | ndhwc — лэйаут выхода модели (ndhwc убирает конверсию выхода ~5% ядра)
-ARGMAX_MODE = "weighted"  # weighted | raw — raw: argmax накопленных логитов без нормализации (деления и weights-аккумулятор не нужны; класс тот же)
+ARGMAX_MODE = "raw"  # raw — argmax накопленных логитов без нормализации (дефолт с 21.12: валидация v12 на 10 кейсах — 0 расхождений с weighted, 1.31x быстрее, weights-аккумулятор не создаётся); weighted остаётся как режим-эталон
 STREAMING_Z = False  # true — потоковое накопление по Z-слэбам в ОЗУ без memmap логитов (один фолд, f32, batch=1; RAM-гард автоматический)
 
 # модели и данные. ПУСТОЕ ЗНАЧЕНИЕ = подпапка проекта (переносимо между
